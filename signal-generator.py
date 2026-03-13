@@ -555,10 +555,11 @@ class RiSPAController:
                 if not self.serial_conn or not self.serial_conn.is_open:
                     break
                 p = self._get_next_pressure()
-                self.serial_conn.write(f"{p}\n".encode())
+                p_cmd = int(round(p))
+                self.serial_conn.write(f"{p_cmd}\n".encode())
                 ts = time.strftime("%H:%M:%S")
-                self.root.after(0, lambda val=p, t=ts: self._append_monitor(f"[{t}] {val:.2f} kPa"))
-                self.root.after(0, lambda val=p: self.last_sent_lbl.config(text=f"{val:.2f} kPa"))
+                self.root.after(0, lambda val=p_cmd, t=ts: self._append_monitor(f"[{t}] {val:d} kPa"))
+                self.root.after(0, lambda val=p_cmd: self.last_sent_lbl.config(text=f"{val:d} kPa"))
                 self.root.after(0, lambda mv=self._last_signal_mv: self.mv_scope_current_lbl.config(text=f"{mv:.2f} mV"))
                 self.root.after(0, lambda mv=self._last_signal_mv: self._append_mv_scope_point(mv))
             except Exception:
