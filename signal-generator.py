@@ -8,6 +8,7 @@ import time
 import math
 import csv
 import os
+import struct
 
 try:
     import pandas as pd
@@ -29,8 +30,8 @@ class RiSPAController:
         # Mapping
         self.icc_min_var  = tk.DoubleVar(value=-70.0)
         self.icc_max_var  = tk.DoubleVar(value=-23.5)
-        self.p_min_var    = tk.DoubleVar(value=-20.0)
-        self.p_max_var    = tk.DoubleVar(value=50.0)
+        self.p_min_var    = tk.DoubleVar(value=-50.0)
+        self.p_max_var    = tk.DoubleVar(value=72.0)
 
         # File playback state
         self.file_data    = []
@@ -50,6 +51,8 @@ class RiSPAController:
         self._last_signal_mv = -46.75
         self.mv_scope_history = []
         self.mv_scope_window_sec = tk.IntVar(value=40)
+        self.endian_var = tk.StringVar(value="Little")
+        self.manual_step_var = tk.DoubleVar(value=0.1)
 
         self._build_ui()
         self.root.update_idletasks()
@@ -165,7 +168,9 @@ class RiSPAController:
         pmin, pmax = self.p_min_var.get(),   self.p_max_var.get()
         if imax == imin:
             return pmin
-        return pmin + ((v - imin) / (imax - imin)) * (pmax - pmin)
+        p = pmin + ((v - imin) / (imax - imin)) * (pmax - pmin)
+        p = max(pmin, min(pmax, p))
+        return round(p)
 
     def on_mapping_change(self, _=None):
         imin = self.icc_min_var.get()
@@ -203,14 +208,21 @@ class RiSPAController:
         self.play_btn = ttk.Button(conn, text="▶", command=self.start_sending, width=4, state="disabled")
         self.play_btn.grid(row=0, column=5, padx=(10, 2))
         self.pause_btn = ttk.Button(conn, text="⏸", command=self.pause_sending, width=4, state="disabled")
-        self.pause_btn.grid(row=0, column=6, padx=2)
-        self.stop_btn = ttk.Button(conn, text="⏹", command=self.stop_sending, width=4, state="disabled")
-        self.stop_btn.grid(row=0, column=7, padx=(2, 10))
+        self.pause_btn.grid(row=0, column=6, padx=(2, 10))
 
         ttk.Label(conn, text="Interval (ms):").grid(row=0, column=8, padx=(4, 4))
         self.rate_var = tk.IntVar(value=10)
         ttk.Spinbox(conn, from_=10, to=2000, increment=10,
                 textvariable=self.rate_var, width=6).grid(row=0, column=9)
+        ttk.Label(conn, text="Endian:").grid(row=0, column=10, padx=(10, 4))
+        self.endian_cb = ttk.Combobox(
+            conn,
+            textvariable=self.endian_var,
+            values=("Big", "Little"),
+            state="readonly",
+            width=8,
+        )
+        self.endian_cb.grid(row=0, column=11)
 
         # Mapping
         map_frame = ttk.LabelFrame(self.root, text="Signal → Pressure Mapping", padding=8)
@@ -237,6 +249,8 @@ class RiSPAController:
         self._build_manual_tab()
         self._build_file_tab()
         self._build_preset_tab()
+        self.root.bind("<Up>", self._on_manual_arrow_key)
+        self.root.bind("<Down>", self._on_manual_arrow_key)
 
         # Send monitor
         mon = ttk.LabelFrame(self.root, text="Send Monitor", padding=8)
@@ -315,6 +329,13 @@ class RiSPAController:
         self.slider_max_lbl = ttk.Label(self.slider_frame, text="-23.5")
         self.slider_max_lbl.pack(side="left")
 
+        step_row = ttk.Frame(tab)
+        step_row.pack(pady=(4, 0))
+        ttk.Button(step_row, text="▼ Down", width=9, command=lambda: self._step_manual_signal(-1)).pack(side="left", padx=(0, 6))
+        ttk.Button(step_row, text="▲ Up", width=9, command=lambda: self._step_manual_signal(1)).pack(side="left", padx=(0, 10))
+        ttk.Label(step_row, text="Step (mV):").pack(side="left")
+        ttk.Spinbox(step_row, from_=0.1, to=10.0, increment=0.1, textvariable=self.manual_step_var, width=6).pack(side="left", padx=(6, 0))
+
     def _build_file_tab(self):
         tab = ttk.Frame(self.notebook, padding=12)
         self.notebook.add(tab, text="  File Playback  ")
@@ -389,6 +410,29 @@ class RiSPAController:
         self.sig_lbl.config(text=f"{v:.2f} mV")
         self.pres_lbl.config(text=f"→  {p:.1f} kPa")
 
+    def _step_manual_signal(self, direction):
+        step = abs(float(self.manual_step_var.get()))
+        if step == 0:
+            return
+        vmin = self.icc_min_var.get()
+        vmax = self.icc_max_var.get()
+        current = self.signal_var.get()
+        updated = current + (step * direction)
+        updated = max(vmin, min(vmax, updated))
+        self.signal_var.set(updated)
+        self.on_slider()
+
+    def _on_manual_arrow_key(self, event):
+        tab_text = self.notebook.tab(self.notebook.select(), "text").strip()
+        if tab_text != "Manual":
+            return
+        if event.keysym == "Up":
+            self._step_manual_signal(1)
+            return "break"
+        if event.keysym == "Down":
+            self._step_manual_signal(-1)
+            return "break"
+
     def browse_file(self):
         path = filedialog.askopenfilename(
             filetypes=[("CSV files", "*.csv"), ("Excel files", "*.xlsx *.xls"), ("All files", "*.*")])
@@ -435,7 +479,13 @@ class RiSPAController:
 
     def _connect(self):
         try:
-            self.serial_conn = serial.Serial(self.port_var.get(), 115200, timeout=1)
+            ser = serial.Serial()
+            ser.port = self.port_var.get()
+            ser.baudrate = 115200
+            ser.timeout = 1
+            ser.dtr = False  # prevent DTR toggle from resetting the Arduino on connect
+            ser.open()
+            self.serial_conn = ser
             self.connected = True
             self.sending = False
             self.status_lbl.config(text="● Connected (Idle)", foreground="green")
@@ -443,7 +493,6 @@ class RiSPAController:
             self.port_cb.config(state="disabled")
             self.play_btn.config(state="normal")
             self.pause_btn.config(state="disabled")
-            self.stop_btn.config(state="normal")
         except Exception as e:
             self.status_lbl.config(text=f"Error: {e}", foreground="red")
 
@@ -460,7 +509,6 @@ class RiSPAController:
         self.port_cb.config(state="readonly")
         self.play_btn.config(state="disabled")
         self.pause_btn.config(state="disabled")
-        self.stop_btn.config(state="disabled")
 
     def start_sending(self):
         if not self.connected or self.sending:
@@ -469,7 +517,6 @@ class RiSPAController:
         self.status_lbl.config(text="● Connected (Sending)", foreground="green")
         self.play_btn.config(state="disabled")
         self.pause_btn.config(state="normal")
-        self.stop_btn.config(state="normal")
         threading.Thread(target=self._send_loop, daemon=True).start()
 
     def pause_sending(self):
@@ -477,19 +524,6 @@ class RiSPAController:
             return
         self.sending = False
         self.status_lbl.config(text="● Connected (Paused)", foreground="orange")
-        self.play_btn.config(state="normal")
-        self.pause_btn.config(state="disabled")
-
-    def stop_sending(self):
-        if not self.connected:
-            return
-        self.sending = False
-        self.file_index = 0
-        self._preset_t = 0.0
-        self.icc_wave_index = 0
-        self.file_progress["value"] = 0
-        self.file_progress_lbl.config(text=f"Row: 0 / {len(self.file_data)}")
-        self.status_lbl.config(text="● Connected (Stopped)", foreground="green")
         self.play_btn.config(state="normal")
         self.pause_btn.config(state="disabled")
 
@@ -556,9 +590,11 @@ class RiSPAController:
                     break
                 p = self._get_next_pressure()
                 p_cmd = int(round(p))
-                self.serial_conn.write(f"{p_cmd}\n".encode())
+                p_cmd = max(-32768, min(32767, p_cmd))
+                pack_format = ">h" if self.endian_var.get() == "Big" else "<h"
+                self.serial_conn.write(struct.pack(pack_format, p_cmd))
                 ts = time.strftime("%H:%M:%S")
-                self.root.after(0, lambda val=p_cmd, t=ts: self._append_monitor(f"[{t}] {val:d} kPa"))
+                self.root.after(0, lambda val=p_cmd, t=ts, endian=self.endian_var.get(): self._append_monitor(f"[{t}] {val:d} kPa ({endian.lower()}-endian)"))
                 self.root.after(0, lambda val=p_cmd: self.last_sent_lbl.config(text=f"{val:d} kPa"))
                 self.root.after(0, lambda mv=self._last_signal_mv: self.mv_scope_current_lbl.config(text=f"{mv:.2f} mV"))
                 self.root.after(0, lambda mv=self._last_signal_mv: self._append_mv_scope_point(mv))
